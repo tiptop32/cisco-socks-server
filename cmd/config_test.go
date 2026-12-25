@@ -25,6 +25,11 @@ func TestConfigValidate(t *testing.T) {
 		wantErr bool
 	}{
 		{"valid", func(*Config) {}, false},
+		{"unauthenticated daemon", func(c *Config) { c.daemon = true }, true},
+		{"authenticated daemon", func(c *Config) {
+			c.daemon = true
+			c.SocksUser, c.SocksPassword = "proxy", "secret"
+		}, false},
 		{"missing user", func(c *Config) { c.CiscoUser = "" }, true},
 		{"no dns servers", func(c *Config) { c.DNSServers = nil }, true},
 		{"dns server with port", func(c *Config) { c.DNSServers = []string{"10.0.0.1:53"} }, true},

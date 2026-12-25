@@ -2,10 +2,13 @@ package service
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"net"
 	"testing"
 	"time"
+
+	"github.com/miekg/dns"
 )
 
 // socksExchange serves one connection with server-side sv and writes req
@@ -40,10 +43,6 @@ func connectFQDN(name string, port int) []byte {
 	req := append([]byte{5, 1, 0, 3, byte(len(name))}, name...)
 
 	return append(req, byte(port>>8), byte(port))
-}
-
-func connected(s *Service, up bool) {
-	s.setStatus(func(st *State) { st.CiscoConnected = up })
 }
 
 func TestSocksAuth(t *testing.T) {
@@ -107,10 +106,10 @@ func TestVPNGate(t *testing.T) {
 
 	greeting := []byte{5, 1, 0}
 
-	s := New(Options{})
+	s := New(Options{DNSServers: []string{"127.0.0.1"}})
 
 	// VPN down: IP destination gets network unreachable without a dial
-	connected(s, false)
+	s.setConnected(time.Time{})
 
 	got := socksExchange(t, s, false, append(greeting, connectIPv4(addr.IP, addr.Port)...), 4)
 	if got[3] != 0x03 {
@@ -124,10 +123,42 @@ func TestVPNGate(t *testing.T) {
 	}
 
 	// VPN up: the request goes through
-	connected(s, true)
+	s.setConnected(time.Now())
 
 	got = socksExchange(t, s, false, append(greeting, connectIPv4(addr.IP, addr.Port)...), 4)
 	if got[3] != 0x00 {
 		t.Errorf("connect with VPN: reply %#x, want success", got[3])
+	}
+
+	s.setConnected(time.Now().Add(-10 * time.Second))
+
+	got = socksExchange(t, s, false, append(greeting, connectIPv4(addr.IP, addr.Port)...), 4)
+	if got[3] != 0 {
+		t.Fatalf("transient poll failure: reply %#x", got[3])
+	}
+
+	// No polling goroutine: a stuck CLI must not leave the gate open.
+	s.setConnected(time.Now().Add(-15 * time.Second))
+
+	got = socksExchange(t, s, false, append(greeting, connectIPv4(addr.IP, addr.Port)...), 4)
+	if got[3] != 0x03 {
+		t.Fatalf("expired VPN confirmation: reply %#x, want network unreachable", got[3])
+	}
+
+	got = socksExchange(t, s, false, append(greeting, connectFQDN("localhost", addr.Port)...), 4)
+	if got[3] != 0x04 {
+		t.Fatalf("expired VPN confirmation: hostname reply %#x, want host unreachable", got[3])
+	}
+
+	_, err = s.forwardDNS(new(dns.Msg).SetQuestion("example.org.", dns.TypeA))
+	if !errors.Is(err, errVPNDown) {
+		t.Fatalf("DNS with expired VPN confirmation: %v", err)
+	}
+
+	s.setConnected(time.Now())
+
+	got = socksExchange(t, s, false, append(greeting, connectIPv4(addr.IP, addr.Port)...), 4)
+	if got[3] != 0 {
+		t.Fatalf("connect after reconfirmation: reply %#x", got[3])
 	}
 }

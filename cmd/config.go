@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"net"
@@ -13,6 +14,8 @@ import (
 	"github.com/merzzzl/cisco-socks-server/internal/service"
 )
 
+var errDaemonAuth = errors.New("config: daemon requires SOCKS credentials")
+
 type Config struct {
 	CiscoUser     string              `yaml:"user"`
 	CiscoPassword string              `yaml:"password"`
@@ -23,6 +26,7 @@ type Config struct {
 	LANClients    []service.LANClient `yaml:"lan_clients"`
 	LANDiscovery  bool                `yaml:"lan_discovery"`
 	noTUI         bool
+	daemon        bool
 	debug         bool
 }
 
@@ -31,19 +35,31 @@ func loadConfig() (*Config, error) {
 
 	flag.BoolVar(&cfg.noTUI, "no-tui", false, "disable TUI, use plain log output")
 	flag.BoolVar(&cfg.debug, "debug", false, "enable debug logging")
+	flag.BoolVar(&cfg.daemon, "daemon", false, "run headless with /etc/cisco-socks5.yaml and preserve the system firewall")
 	flag.Parse()
 
-	name, ok := os.LookupEnv("SUDO_USER")
-	if !ok || name == "" {
-		return nil, fmt.Errorf("SUDO_USER is not set, run with sudo")
+	var (
+		data []byte
+		err  error
+	)
+
+	if cfg.daemon {
+		cfg.noTUI = true
+		data, err = os.ReadFile("/etc/cisco-socks5.yaml")
+	} else {
+		name, ok := os.LookupEnv("SUDO_USER")
+		if !ok || name == "" {
+			return nil, fmt.Errorf("SUDO_USER is not set, run with sudo")
+		}
+
+		usr, lookupErr := user.Lookup(name)
+		if lookupErr != nil {
+			return nil, fmt.Errorf("failed to lookup user %q: %w", name, lookupErr)
+		}
+
+		data, err = os.ReadFile(filepath.Join(usr.HomeDir, ".cisco-socks5.yaml"))
 	}
 
-	usr, err := user.Lookup(name)
-	if err != nil {
-		return nil, fmt.Errorf("failed to lookup user %q: %w", name, err)
-	}
-
-	data, err := os.ReadFile(filepath.Join(usr.HomeDir, ".cisco-socks5.yaml"))
 	if err != nil {
 		return nil, fmt.Errorf("failed to read config: %w", err)
 	}
@@ -101,6 +117,10 @@ func (c *Config) validate() error {
 		}
 	}
 
+	if c.daemon && (c.SocksUser == "" || c.SocksPassword == "") {
+		return errDaemonAuth
+	}
+
 	if (c.SocksUser == "") != (c.SocksPassword == "") {
 		return fmt.Errorf("config: socks_user and socks_password must be set together")
 	}
@@ -118,5 +138,6 @@ func (c *Config) serviceOptions() service.Options {
 		SocksUser:     c.SocksUser,
 		SocksPassword: c.SocksPassword,
 		LANDiscovery:  c.LANDiscovery,
+		PreservePF:    c.daemon,
 	}
 }

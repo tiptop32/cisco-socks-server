@@ -12,6 +12,7 @@ import (
 
 const (
 	ciscoPollInterval    = 5 * time.Second
+	ciscoStatusTTL       = 3 * ciscoPollInterval
 	ciscoMaxConnectDelay = time.Minute
 	// how long to trust agent-driven reconnection before forcing a disconnect:
 	// the agent can stay in "Reconnecting" indefinitely (observed 6+ min), and
@@ -52,28 +53,35 @@ func (sv *ciscoSupervisor) tick(ctx context.Context) time.Duration {
 
 	delay := ciscoPollInterval
 
-	state, err := cisco.Status(ctx)
+	observed := time.Now()
+	poll, cancel := context.WithTimeout(ctx, ciscoPollInterval)
+	state, err := cisco.Status(poll)
+
+	cancel()
 
 	switch {
 	case err != nil:
-		// transient CLI failure (the vpn binary occasionally aborts);
-		// keep the last known status and poll again
+		// An inconclusive poll never extends the last successful confirmation.
 		slog.Error("failed to get cisco state", "error", err)
+	case state == cisco.StateUnknown:
+		slog.Warn("unrecognized cisco state")
 	case state == cisco.StateConnected:
 		sv.connectDelay = ciscoPollInterval
 		sv.reconnectingSince = time.Time{}
-		sv.setConnected(true)
+		sv.s.setConnected(observed)
 	case state == cisco.StateReconnecting:
-		sv.setConnected(false)
+		sv.s.setConnected(time.Time{})
 		sv.awaitReconnect(ctx)
 	default:
 		sv.reconnectingSince = time.Time{}
-		sv.setConnected(false)
+		sv.s.setConnected(time.Time{})
 		delay = sv.connect(ctx)
 	}
 
 	if sv.s.GetState().CiscoConnected {
-		sv.disablePF(ctx)
+		if !sv.s.opts.PreservePF {
+			sv.disablePF(ctx)
+		}
 
 		if !sv.readyNotified {
 			close(sv.s.ciscoReady)
@@ -164,10 +172,12 @@ func (sv *ciscoSupervisor) confirmLAN(cur, next lanSnapshot) bool {
 // setConnected records the VPN status. Losing the connection also resets
 // PFDisabled: Cisco re-enables pf on every reconnect, so pfctl -d must run
 // again.
-func (sv *ciscoSupervisor) setConnected(connected bool) {
-	sv.s.setStatus(func(st *State) {
-		st.CiscoConnected = connected
-		if !connected {
+func (s *Service) setConnected(observed time.Time) {
+	s.setStatus(func(st *State) {
+		s.confirmed = observed
+		st.CiscoConnected = !observed.IsZero()
+
+		if !st.CiscoConnected {
 			st.PFDisabled = false
 		}
 	})
@@ -204,6 +214,8 @@ func (sv *ciscoSupervisor) awaitReconnect(ctx context.Context) {
 // connect issues "vpn -s connect" and returns the delay before the next tick:
 // the regular poll interval, or an exponential backoff after a failure.
 func (sv *ciscoSupervisor) connect(ctx context.Context) time.Duration {
+	// Bound even a delayed post-connect reply. A long login waits for the next poll.
+	observed := time.Now()
 	err := cisco.Connect(ctx, sv.s.opts.CiscoProfile, sv.s.opts.CiscoUser, sv.s.opts.CiscoPassword)
 
 	switch {
@@ -223,7 +235,7 @@ func (sv *ciscoSupervisor) connect(ctx context.Context) time.Duration {
 	default:
 		sv.connectDelay = ciscoPollInterval
 		sv.connectedByUs = true
-		sv.setConnected(true)
+		sv.s.setConnected(observed)
 	}
 
 	return ciscoPollInterval
@@ -252,7 +264,7 @@ func (sv *ciscoSupervisor) disablePF(ctx context.Context) {
 // shutdown disconnects the VPN only if this process connected it, bounded by
 // ciscoDisconnectTimeout so a wedged agent cannot block exit.
 func (sv *ciscoSupervisor) shutdown(ctx context.Context) {
-	sv.setConnected(false)
+	sv.s.setConnected(time.Time{})
 
 	if !sv.connectedByUs {
 		return

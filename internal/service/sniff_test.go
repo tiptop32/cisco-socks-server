@@ -52,8 +52,8 @@ func TestObserveSYNRotatedMAC(t *testing.T) {
 	s := New(Options{SocksUser: "u", SocksPassword: "p", LANClients: []LANClient{{IP: staticIP, MAC: staticMAC}}})
 	s.setStatus(func(st *State) {
 		*st = lanState()
-		st.CiscoConnected = true
 	})
+	s.setConnected(time.Now())
 
 	arp := &fakeARP{entries: map[string]route.ArpEntry{staticIP: {MAC: staticMAC, Iface: "en0"}}}
 	s.arp = arp.ops()

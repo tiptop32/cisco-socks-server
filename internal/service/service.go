@@ -39,6 +39,7 @@ type Options struct {
 	// LANDiscovery enables client autodiscovery without auth, i.e. an open
 	// proxy for everyone on the network. Auth enables it on its own.
 	LANDiscovery bool
+	PreservePF   bool
 }
 
 type Service struct {
@@ -50,6 +51,7 @@ type Service struct {
 	watchSYN   func(ctx context.Context, iface, port string, onSYN func(netip.Addr, string)) error
 	listenLAN  func(ctx context.Context, iface string) (net.Listener, error)
 	status     State
+	confirmed  time.Time
 	opts       Options
 	mu         sync.RWMutex
 }
@@ -81,7 +83,15 @@ func (s *Service) GetState() State {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	return s.status
+	state := s.status
+	if state.CiscoConnected {
+		// Check at use time even if polling stalls. Wall time also covers sleep.
+		now := time.Now()
+		age := now.Round(0).Sub(s.confirmed.Round(0))
+		state.CiscoConnected = age >= 0 && age < ciscoStatusTTL && now.Sub(s.confirmed) < ciscoStatusTTL
+	}
+
+	return state
 }
 
 func (s *Service) setStatus(fn func(*State)) {

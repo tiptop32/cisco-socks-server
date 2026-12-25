@@ -109,6 +109,10 @@ func (s *Service) forwardDNS(r *dns.Msg) (*dns.Msg, error) {
 	var lastErr error
 
 	for _, server := range s.opts.DNSServers {
+		if !s.GetState().CiscoConnected {
+			return nil, errVPNDown
+		}
+
 		resp, _, err := client.Exchange(req, net.JoinHostPort(server, "53"))
 		if err != nil {
 			lastErr = err
